@@ -24,6 +24,7 @@ Per Keep a Changelog there are 6 main categories of changes:
 
 - Changed: Switched to `#![no_std]` with `alloc` dependency. @waywardmonkeys
 - Changed: Updated MSRV from 1.36 to 1.39 to enable `no_std`.
+- Fixed: Avoid arithmetic overflow and wrap-around corruption in `allocate_range` and `allocate_range_aligned` for large lengths, alignments, and ranges near `T::MAX`. @JonathanLStoff
 
 ## v0.1.5
 
