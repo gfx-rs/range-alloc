@@ -140,24 +140,27 @@ where
     fn allocate_range_impl(
         &mut self,
         length: T,
-        align_start: impl Fn(T) -> T,
+        align_start: impl Fn(T, T) -> Option<T>,
     ) -> Result<Range<T>, RangeAllocationError<T>> {
-        assert_ne!(length + length, length);
-
         // This is actually correct. With the trait bound as it is, we have
         // no way to summon a value of 0 directly, so we make one by subtracting
         // something from itself. Once the trait bound can be changed, this can
         // be fixed.
         #[allow(clippy::eq_op)]
-        let mut fragmented_free_length = length - length;
+        let zero = length - length;
+        assert!(length > zero);
+
+        let mut fragmented_free_length = zero;
         let mut best_fit: Option<(usize, T)> = None;
 
         for (index, range) in self.free_ranges.iter().cloned().enumerate() {
             let range_length = range.end - range.start;
             fragmented_free_length += range_length;
 
-            let aligned_start = align_start(range.start);
-
+            let aligned_start = match align_start(range.start, range_length) {
+                Some(aligned_start) => aligned_start,
+                None => continue,
+            };
             if aligned_start >= range.end {
                 continue;
             }
@@ -222,7 +225,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if `length` is zero.
+    /// Panics if `length` is zero (or negative for signed types).
     ///
     /// # Example
     ///
@@ -236,7 +239,7 @@ where
     /// assert_eq!(b, 30..50);
     /// ```
     pub fn allocate_range(&mut self, length: T) -> Result<Range<T>, RangeAllocationError<T>> {
-        self.allocate_range_impl(length, |start| start)
+        self.allocate_range_impl(length, |start, _| Some(start))
     }
 
     /// Allocates a sub-range of the given `length` whose start is aligned
@@ -250,7 +253,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if `length` or `alignment` is zero.
+    /// Panics if `length` or `alignment` is zero (or negative for signed types).
     ///
     /// # Example
     ///
@@ -277,10 +280,21 @@ where
     where
         T: Rem<Output = T>,
     {
-        assert_ne!(alignment + alignment, alignment);
-        self.allocate_range_impl(length, |start| {
-            let padding = (alignment - start % alignment) % alignment;
-            start + padding
+        #[allow(clippy::eq_op)]
+        let zero = alignment - alignment;
+        assert!(alignment > zero);
+        self.allocate_range_impl(length, |start, range_length| {
+            let rem = start % alignment;
+            let padding = if rem > zero {
+                alignment - rem
+            } else {
+                zero - rem
+            };
+            if padding >= range_length {
+                None
+            } else {
+                Some(start + padding)
+            }
         })
     }
 
@@ -717,5 +731,75 @@ mod tests {
         assert_eq!(alloc.free_ranges, vec![7..10]);
         alloc.free_range(0..4);
         assert_eq!(alloc.free_ranges, vec![0..4, 7..10]);
+    }
+
+    #[test]
+    fn test_aligned_overflow_near_max() {
+        let mut alloc = RangeAllocator::new(0u8..0xFFu8);
+        assert_eq!(alloc.allocate_range(250), Ok(0..250));
+        // Next multiple of 16 after 250 is 256, which overflows u8.
+        assert_eq!(
+            alloc.allocate_range_aligned(4, 16),
+            Err(RangeAllocationError {
+                fragmented_free_length: 5,
+            })
+        );
+        assert_eq!(alloc.free_ranges, vec![250..255]);
+
+        // With an earlier non-exact free range, scanning past 250..255 must not panic or wrap.
+        alloc.free_range(16..32);
+        assert_eq!(alloc.allocate_range_aligned(4, 16), Ok(16..20));
+        assert_eq!(alloc.free_ranges, vec![20..32, 250..255]);
+    }
+
+    #[test]
+    fn test_large_length_and_alignment_no_overflow() {
+        let mut alloc = RangeAllocator::new(0u32..0xFFFF_FFFFu32);
+        let half = 0x8000_0000u32;
+        assert_eq!(alloc.allocate_range_aligned(half, half), Ok(0..half));
+
+        let mut small = RangeAllocator::new(0u32..100u32);
+        assert_eq!(
+            small.allocate_range(half),
+            Err(RangeAllocationError {
+                fragmented_free_length: 100,
+            })
+        );
+    }
+
+    #[test]
+    fn test_aligned_negative_start() {
+        let mut alloc = RangeAllocator::new(-50i8..50i8);
+        assert_eq!(alloc.allocate_range_aligned(4, 8), Ok(-48..-44));
+        assert_eq!(alloc.allocate_range_aligned(10, 100), Ok(0..10));
+
+        let mut neg = RangeAllocator::new(-50i8..-10i8);
+        assert_eq!(
+            neg.allocate_range_aligned(4, 100),
+            Err(RangeAllocationError {
+                fragmented_free_length: 40,
+            })
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_zero_length_panics() {
+        let mut alloc = RangeAllocator::new(0u32..16u32);
+        let _ = alloc.allocate_range(0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_zero_alignment_panics() {
+        let mut alloc = RangeAllocator::new(0u32..16u32);
+        let _ = alloc.allocate_range_aligned(4, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_negative_alignment_panics() {
+        let mut alloc = RangeAllocator::new(0i32..16i32);
+        let _ = alloc.allocate_range_aligned(4, -4);
     }
 }
